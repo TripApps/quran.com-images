@@ -46,51 +46,21 @@ def parse_tsv(path):
     return rows
 
 
-def build_pages(rows):
-    # (page, sura, ayah, line) -> rect in source pixels (x from this ayah's own glyphs only)
-    line_rects = defaultdict(lambda: [float("inf"), float("-inf"), float("inf"), float("-inf")])
+def compute_line_y_ranges(rows):
+    """(page, line) -> (y_out, h_out) in the 290x420 output canvas: each text line's full vertical
+    extent, extended to tile edge-to-edge with its neighboring lines (see inline comments below).
+    This is the single source of truth for a line's height — both the per-ayah export (whose segs
+    span the full line height) and the per-word export (which should match the containing line's
+    height rather than each word's own tight ink extent) depend on it, so they stay pixel-identical
+    for the same (page, line).
+    """
     # (page, line) -> [min_y, max_y] across ALL ayat sharing that line (full line ink extent)
     full_line_y = defaultdict(lambda: [float("inf"), float("-inf")])
-    # tracks [min_x, max_x, min_y, max_y]
     for r in rows:
-        key = (r["page_number"], r["sura_number"], r["ayah_number"], r["line_number"])
-        acc = line_rects[key]
-        acc[0] = min(acc[0], r["min_x"])
-        acc[1] = max(acc[1], r["max_x"])
-        acc[2] = min(acc[2], r["min_y"])
-        acc[3] = max(acc[3], r["max_y"])
-
         line_key = (r["page_number"], r["line_number"])
         ly = full_line_y[line_key]
         ly[0] = min(ly[0], r["min_y"])
         ly[1] = max(ly[1], r["max_y"])
-
-    # For every line, sort the ayat sharing it left-to-right by their own raw x extent, then find
-    # each ayah segment's x0/x1 as the shared boundary with its neighbor(s) on that line: the
-    # outermost ayah's outer edge snaps to the page's true edge (0 / SRC_WIDTH — covering the
-    # natural page margin, matching the old hand-authored data's x=0,w=290 whole-line convention),
-    # and each INTERNAL boundary between two ayat is the midpoint of their two raw edges, rounded
-    # *once* and shared by both neighbors. Rounding each side's edge independently (as a plain
-    # per-ayah ink extent) can leave a spurious 1-2 unit gap between two ayat sharing a line even
-    # though the real inter-word space rounds away to ~0 at this scale; sharing one rounded value
-    # for the boundary guarantees the two segments touch exactly, with no gap or overlap.
-    segs_by_line = defaultdict(list)  # (page, line) -> [(sura, ayah, min_x, max_x), ...]
-    for (page, sura, ayah, line), (min_x, max_x, min_y, max_y) in line_rects.items():
-        segs_by_line[(page, line)].append((sura, ayah, min_x, max_x))
-
-    line_x_bounds = {}  # (page, sura, ayah, line) -> (x0_out, x1_out)
-    for (page, line), items in segs_by_line.items():
-        items.sort(key=lambda t: t[2])
-        n = len(items)
-        edges = [0] * (n + 1)
-        edges[0] = 0
-        edges[n] = OUT_WIDTH
-        for i in range(1, n):
-            prev_max_x = items[i - 1][3]
-            cur_min_x = items[i][2]
-            edges[i] = round((prev_max_x + cur_min_x) / 2 * SX)
-        for i, (sura, ayah, _, _) in enumerate(items):
-            line_x_bounds[(page, sura, ayah, line)] = (edges[i], edges[i + 1])
 
     # Extend each line's [min_y, max_y] to the midpoint with its vertical neighbors on the same
     # page, so consecutive lines' highlight rects tile edge-to-edge with no gap between them
@@ -139,6 +109,18 @@ def build_pages(rows):
             bottom = min(bottom, float(SRC_HEIGHT))
             line_y_range[(page, line)] = (top, bottom)
 
+    # Pages 1 and 2 open with a decorative surah-name banner that isn't glyph data (it has no bbox
+    # rows at all, ornamental rather than text), so the general mirror-a-normal-line-gap logic above
+    # has no way to know the first tracked line's real top-side neighbor is that banner, not another
+    # text line. Page 1's first tracked line (line 2, Bismillah) extends all the way to the top of
+    # the page (y=0) — matching how every other outer touching edge in this pipeline (x-margins,
+    # first/last line on ordinary pages) extends fully to the true page boundary rather than
+    # stopping partway. Page 2 doesn't get the same treatment: the element directly above its first
+    # tracked line isn't the banner but an untracked Basmala line sitting close beneath it (real gap
+    # only ~5px), which the generic heuristic already extends into reasonably.
+    if (1, 2) in line_y_range:
+        line_y_range[(1, 2)] = (0.0, line_y_range[(1, 2)][1])
+
     # Round each line's top/bottom boundary to a single shared integer *once*, then derive height
     # by subtracting those integers. Rounding y and h independently (round(top), round(bottom-top))
     # can disagree by 1px with the neighboring line's independently-rounded top, since round(a) +
@@ -148,16 +130,108 @@ def build_pages(rows):
         key: (round(top * SY), round(bottom * SY)) for key, (top, bottom) in line_y_range.items()
     }
 
+    # Manual fine-tune (in OUTPUT units, applied after rounding so the shift is exact): shift every
+    # line on page 1 down by 7 output units and on page 2 down by 9, uniformly — each line keeps its
+    # own height, only its position moves. Requested directly after visual review.
+    for page, delta in {1: 7, 2: 9}.items():
+        for (p, line), (y_out, y_bottom_out) in list(line_y_rounded.items()):
+            if p == page:
+                line_y_rounded[(p, line)] = (y_out + delta, y_bottom_out + delta)
+
+    return {key: (y_out, y_bottom_out - y_out) for key, (y_out, y_bottom_out) in line_y_rounded.items()}
+
+
+def compute_shared_x_bounds(items_by_line, outer_edge_mode="margin"):
+    """items_by_line: (page, line) -> [(key, min_x, max_x), ...] in SOURCE pixels, one item per
+    segment sharing that line (an ayah's segment on that line, or a word). Returns key -> (x_out,
+    x1_out) in the OUTPUT canvas: each item is sorted left-to-right by its own raw x extent, then
+    its x0/x1 becomes the shared boundary with its neighbor(s) on that line — each INTERNAL
+    boundary is the midpoint of the two neighbors' raw edges, rounded *once* and shared by both.
+    Rounding each side's edge independently (as a plain per-item ink extent) can leave a spurious
+    1-2 unit gap between two neighbors sharing a line even though the real inter-item space rounds
+    away to ~0 at this scale; sharing one rounded value for the boundary guarantees the two
+    segments touch exactly, with no gap or overlap — and, for words specifically, this also removes
+    the untappable dead zone between adjacent word highlight boxes.
+
+    `outer_edge_mode` controls each line's two OUTER edges (the first item's left edge and the last
+    item's right edge, which have no neighbor to share a boundary with):
+      "margin" — snap to the page's true edge (0 / OUT_WIDTH, covering the natural page margin —
+                 used for ayah segs, to match the old hand-authored data's x=0,w=290 convention).
+      "mirror" — extend past the item's own tight ink edge by the same distance its INNER edge just
+                 got extended toward its neighbor (i.e. half the gap to that neighbor's own tight
+                 edge). Used for words: it gives the first/last word on a line a bit of the same
+                 gap-closing tap-target growth every other word gets from the median split, without
+                 ballooning all the way out to the page margin. A line with only one item has no
+                 neighbor to measure that distance from, so it falls back to the item's own tight
+                 edge (zero extension) in that case.
+    """
+    bounds = {}
+    for (page, line), items in items_by_line.items():
+        items = sorted(items, key=lambda t: t[1])
+        n = len(items)
+        edges = [0] * (n + 1)
+        tight_left0 = round(items[0][1] * SX)
+        tight_right_n = round(items[-1][2] * SX)
+        edges[0] = 0 if outer_edge_mode == "margin" else tight_left0
+        edges[n] = OUT_WIDTH if outer_edge_mode == "margin" else tight_right_n
+        for i in range(1, n):
+            prev_max_x = items[i - 1][2]
+            cur_min_x = items[i][1]
+            edges[i] = round((prev_max_x + cur_min_x) / 2 * SX)
+        if outer_edge_mode == "mirror" and n > 1:
+            first_own_right = round(items[0][2] * SX)
+            inner_extension_first = max(0, edges[1] - first_own_right)
+            edges[0] = max(0, tight_left0 - inner_extension_first)
+
+            last_own_left = round(items[-1][1] * SX)
+            inner_extension_last = max(0, last_own_left - edges[n - 1])
+            edges[n] = min(OUT_WIDTH, tight_right_n + inner_extension_last)
+        for i, (key, _, _) in enumerate(items):
+            bounds[key] = (edges[i], edges[i + 1])
+    return bounds
+
+
+def build_pages(rows):
+    # (page, sura, ayah, line) -> rect in source pixels (x from this ayah's own glyphs only)
+    line_rects = defaultdict(lambda: [float("inf"), float("-inf"), float("inf"), float("-inf")])
+    # tracks [min_x, max_x, min_y, max_y]
+    for r in rows:
+        key = (r["page_number"], r["sura_number"], r["ayah_number"], r["line_number"])
+        acc = line_rects[key]
+        acc[0] = min(acc[0], r["min_x"])
+        acc[1] = max(acc[1], r["max_x"])
+        acc[2] = min(acc[2], r["min_y"])
+        acc[3] = max(acc[3], r["max_y"])
+
+    line_y_rounded = compute_line_y_ranges(rows)
+
+    segs_by_line = defaultdict(list)  # (page, line) -> [(key, min_x, max_x), ...]
+    for key, (min_x, max_x, min_y, max_y) in line_rects.items():
+        page, sura, ayah, line = key
+        segs_by_line[(page, line)].append((key, min_x, max_x))
+
+    line_x_bounds = compute_shared_x_bounds(segs_by_line)  # (page, sura, ayah, line) -> (x0_out, x1_out)
+
     # page -> (sura, ayah) -> list of (line_number, seg dict)
     pages = defaultdict(lambda: defaultdict(list))
     for (page, sura, ayah, line), (min_x, max_x, min_y, max_y) in line_rects.items():
         x_out, x1_out = line_x_bounds[(page, sura, ayah, line)]
         w_out = x1_out - x_out
-        y_out, y_bottom_out = line_y_rounded[(page, line)]
-        h_out = y_bottom_out - y_out
+        y_out, h_out = line_y_rounded[(page, line)]
 
         seg = {"y": y_out, "x": x_out, "w": w_out, "h": h_out}
         pages[page][(sura, ayah)].append((line, seg))
+
+    # Special case, page 3: move the shared boundary between ayah 6 and ayah 7 on line 2 the other
+    # way — ayah 7's segment widens by 9 from its far edge, and ayah 6's segment starts 9 later
+    # (narrowing by 9 to keep its far edge, which touches the page margin, in place).
+    for _, seg in pages[3][(2, 7)]:
+        if seg["y"] == 31:
+            seg["w"] += 9
+    for _, seg in pages[3][(2, 6)]:
+        if seg["y"] == 31:
+            seg["x"] += 9
+            seg["w"] -= 9
 
     return pages
 
