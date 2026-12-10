@@ -59,6 +59,9 @@ def parse_tsv(path):
                     "ayah_number": int(cols[idx["ayah_number"]]),
                     "glyph_position": int(cols[idx["glyph_position"]]),
                     "word_position": None if word_position_raw == "NULL" else int(word_position_raw),
+                    # Optional column (generate_warsh.py emits it): glyphs that belong to no word
+                    # even when they sit between two words, e.g. a mid-ayah hizb marker.
+                    "is_ornament": "is_ornament" in idx and cols[idx["is_ornament"]] == "1",
                     "min_x": float(cols[idx["min_x"]]),
                     "max_x": float(cols[idx["max_x"]]),
                     "min_y": float(cols[idx["min_y"]]),
@@ -68,7 +71,7 @@ def parse_tsv(path):
     return rows
 
 
-def build_words(rows):
+def build_words(rows, hafs_tweaks=True):
     # (page, sura, ayah) -> glyph rows, so we can forward-fill word_position in glyph order.
     by_ayah = defaultdict(list)
     for r in rows:
@@ -103,6 +106,13 @@ def build_words(rows):
 
         current_word = None
         for r in glyphs:
+            if r["is_ornament"]:
+                ornament_seq += 1
+                ornament_items_by_line[(r["page_number"], r["line_number"])].append(
+                    (("ornament", ornament_seq), r["min_x"], r["max_x"])
+                )
+                dropped += 1
+                continue
             if r["word_position"] is not None:
                 current_word = r["word_position"]
             if current_word is None:
@@ -147,7 +157,7 @@ def build_words(rows):
     # its neighbors on the same line instead of every word having a slightly different height/y
     # depending on which glyphs (e.g. tall vs short diacritics) happen to be in it. Reuse the exact
     # same per-line y/h the ayah export computes, so word and ayah highlighting stay consistent.
-    line_y_rounded = compute_line_y_ranges(rows)
+    line_y_rounded = compute_line_y_ranges(rows, hafs_tweaks)
 
     # Close the horizontal gaps between neighboring words' tight ink extents by sharing each
     # INTERNAL boundary at the midpoint with its neighbor on the same line (same trick the ayah
@@ -239,14 +249,17 @@ def emit_page_file_ayamodel(page_number, words):
 
 
 def main():
-    if len(sys.argv) not in (3, 4):
-        print(f"usage: {sys.argv[0]} <input.tsv> <output_dir> [ayamodel_output_dir]", file=sys.stderr)
+    # --no-hafs-tweaks: see export_flutter_bboxes.py.
+    args = [a for a in sys.argv[1:] if a != "--no-hafs-tweaks"]
+    hafs_tweaks = len(args) == len(sys.argv) - 1
+    if len(args) not in (2, 3):
+        print(f"usage: {sys.argv[0]} [--no-hafs-tweaks] <input.tsv> <output_dir> [ayamodel_output_dir]", file=sys.stderr)
         sys.exit(1)
 
-    tsv_path, out_dir = sys.argv[1], sys.argv[2]
-    ayamodel_out_dir = sys.argv[3] if len(sys.argv) == 4 else None
+    tsv_path, out_dir = args[0], args[1]
+    ayamodel_out_dir = args[2] if len(args) == 3 else None
     rows = parse_tsv(tsv_path)
-    pages = build_words(rows)
+    pages = build_words(rows, hafs_tweaks)
 
     out_of_range = 0
     for page_number, words in pages.items():

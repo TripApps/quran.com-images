@@ -46,7 +46,7 @@ def parse_tsv(path):
     return rows
 
 
-def compute_line_y_ranges(rows):
+def compute_line_y_ranges(rows, hafs_tweaks=True):
     """(page, line) -> (y_out, h_out) in the 290x420 output canvas: each text line's full vertical
     extent, extended to tile edge-to-edge with its neighboring lines (see inline comments below).
     This is the single source of truth for a line's height — both the per-ayah export (whose segs
@@ -118,7 +118,7 @@ def compute_line_y_ranges(rows):
     # stopping partway. Page 2 doesn't get the same treatment: the element directly above its first
     # tracked line isn't the banner but an untracked Basmala line sitting close beneath it (real gap
     # only ~5px), which the generic heuristic already extends into reasonably.
-    if (1, 2) in line_y_range:
+    if hafs_tweaks and (1, 2) in line_y_range:
         line_y_range[(1, 2)] = (0.0, line_y_range[(1, 2)][1])
 
     # Round each line's top/bottom boundary to a single shared integer *once*, then derive height
@@ -133,7 +133,7 @@ def compute_line_y_ranges(rows):
     # Manual fine-tune (in OUTPUT units, applied after rounding so the shift is exact): shift every
     # line on page 1 down by 7 output units and on page 2 down by 9, uniformly — each line keeps its
     # own height, only its position moves. Requested directly after visual review.
-    for page, delta in {1: 7, 2: 9}.items():
+    for page, delta in ({1: 7, 2: 9} if hafs_tweaks else {}).items():
         for (p, line), (y_out, y_bottom_out) in list(line_y_rounded.items()):
             if p == page:
                 line_y_rounded[(p, line)] = (y_out + delta, y_bottom_out + delta)
@@ -191,7 +191,7 @@ def compute_shared_x_bounds(items_by_line, outer_edge_mode="margin"):
     return bounds
 
 
-def build_pages(rows):
+def build_pages(rows, hafs_tweaks=True):
     # (page, sura, ayah, line) -> rect in source pixels (x from this ayah's own glyphs only)
     line_rects = defaultdict(lambda: [float("inf"), float("-inf"), float("inf"), float("-inf")])
     # tracks [min_x, max_x, min_y, max_y]
@@ -203,7 +203,7 @@ def build_pages(rows):
         acc[2] = min(acc[2], r["min_y"])
         acc[3] = max(acc[3], r["max_y"])
 
-    line_y_rounded = compute_line_y_ranges(rows)
+    line_y_rounded = compute_line_y_ranges(rows, hafs_tweaks)
 
     segs_by_line = defaultdict(list)  # (page, line) -> [(key, min_x, max_x), ...]
     for key, (min_x, max_x, min_y, max_y) in line_rects.items():
@@ -222,6 +222,13 @@ def build_pages(rows):
         seg = {"y": y_out, "x": x_out, "w": w_out, "h": h_out}
         pages[page][(sura, ayah)].append((line, seg))
 
+    if hafs_tweaks:
+        apply_hafs_page_3_tweak(pages)
+
+    return pages
+
+
+def apply_hafs_page_3_tweak(pages):
     # Special case, page 3: move the shared boundary between ayah 6 and ayah 7 on line 2 the other
     # way — ayah 7's segment widens by 9 from its far edge, and ayah 6's segment starts 9 later
     # (narrowing by 9 to keep its far edge, which touches the page margin, in place).
@@ -232,8 +239,6 @@ def build_pages(rows):
         if seg["y"] == 31:
             seg["x"] += 9
             seg["w"] -= 9
-
-    return pages
 
 
 def emit_page_file(page_number, ayat_by_key):
@@ -257,13 +262,17 @@ def emit_page_file(page_number, ayat_by_key):
 
 
 def main():
-    if len(sys.argv) != 3:
-        print(f"usage: {sys.argv[0]} <input.tsv> <output_dir>", file=sys.stderr)
+    # --no-hafs-tweaks: skip the manual fine-tunes made for specific Hafs pages (1, 2 and 3) when
+    # exporting another mushaf, e.g. the Warsh TSV from generate_warsh.py.
+    args = [a for a in sys.argv[1:] if a != "--no-hafs-tweaks"]
+    hafs_tweaks = len(args) == len(sys.argv) - 1
+    if len(args) != 2:
+        print(f"usage: {sys.argv[0]} [--no-hafs-tweaks] <input.tsv> <output_dir>", file=sys.stderr)
         sys.exit(1)
 
-    tsv_path, out_dir = sys.argv[1], sys.argv[2]
+    tsv_path, out_dir = args
     rows = parse_tsv(tsv_path)
-    pages = build_pages(rows)
+    pages = build_pages(rows, hafs_tweaks)
 
     out_of_range = 0
     for page_number, ayat_by_key in pages.items():
