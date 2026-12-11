@@ -23,6 +23,7 @@ import argparse
 import json
 import os
 import sys
+from concurrent.futures import ProcessPoolExecutor
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -152,7 +153,8 @@ def build_word_positions(data_dir):
     return word_positions
 
 
-def render_page(page, fonts, out_dir, tsv_rows, word_positions):
+def render_page(page, fonts, out_dir, word_positions):
+    tsv_rows = []
     image = Image.new("RGBA", (WIDTH, HEIGHT), (255, 255, 255, 0))
     draw = ImageDraw.Draw(image)
 
@@ -202,6 +204,15 @@ def render_page(page, fonts, out_dir, tsv_rows, word_positions):
             )
 
     save_png(image, os.path.join(out_dir, f"{page['page']}.png"))
+    return tsv_rows
+
+
+def render_page_number(args):
+    n, data_dir, out_dir, word_positions = args
+    fonts = Fonts(os.path.join(data_dir, "fonts"))
+    rows = render_page(load_page(data_dir, n), fonts, out_dir, word_positions)
+    print(f"Page: {n}", file=sys.stderr)
+    return rows
 
 
 def main():
@@ -213,12 +224,12 @@ def main():
     args = ap.parse_args()
 
     os.makedirs(args.output, exist_ok=True)
-    fonts = Fonts(os.path.join(args.data, "fonts"))
     word_positions = build_word_positions(args.data)
     tsv_rows = []
-    for n in parse_pages(args.pages):
-        render_page(load_page(args.data, n), fonts, args.output, tsv_rows, word_positions)
-        print(f"Page: {n}", file=sys.stderr)
+    jobs = [(n, args.data, args.output, word_positions) for n in parse_pages(args.pages)]
+    with ProcessPoolExecutor() as ex:
+        for rows in ex.map(render_page_number, jobs):
+            tsv_rows.extend(rows)
 
     with open(args.tsv, "w", encoding="utf-8") as f:
         f.write("\t".join([
